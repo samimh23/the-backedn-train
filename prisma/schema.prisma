@@ -1,0 +1,364 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  COACH
+  CLIENT
+  ADMIN
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  INACTIVE
+  CANCELLED
+  EXPIRED
+  PAUSED
+}
+
+enum PlanStatus {
+  ACTIVE
+  INACTIVE
+  DRAFT
+}
+
+enum ReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// Main User model
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String    @map("password_hash")
+  firstName     String    @map("first_name")
+  lastName      String    @map("last_name")
+  avatar        String?
+  role          UserRole
+  isActive      Boolean   @default(true) @map("is_active")
+  isVerified    Boolean   @default(false) @map("is_verified") // Email verification
+  timezone      String    @default("UTC")
+  lastLoginAt   DateTime? @map("last_login_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  // One-to-one relationships
+  coach  Coach?
+  client Client?
+  refreshTokens RefreshToken[]
+
+  @@map("users")
+  @@index([role])
+  @@index([isActive])
+  @@index([createdAt]) // For analytics/reporting
+}
+
+model RefreshToken {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  token       String    @unique // Hashed token value
+  expires     DateTime
+  isRevoked   Boolean   @default(false) @map("is_revoked")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  
+  // Relationships
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+  @@index([userId])
+  @@index([token])
+  @@index([expires]) // For cleanup jobs
+}
+
+model Coach {
+  id                 String   @id @default(cuid())
+  userId             String   @unique @map("user_id")
+  bio                String?  @db.Text // Use Text for longer content
+  phone              String?
+  location           String?
+  yearsExperience    Int?     @map("years_experience")
+  monthlyRate        Decimal? @map("monthly_rate") @db.Decimal(10, 2)
+  specialties        String[] // Consider moving to separate table if complex
+  certifications     String[] // Consider moving to separate table if complex
+  isAcceptingClients Boolean  @default(true) @map("is_accepting_clients")
+  rating             Decimal  @default(0.00) @db.Decimal(3, 2)
+  totalReviews       Int      @default(0) @map("total_reviews")
+  maxClients         Int?     @default(10) @map("max_clients") // Capacity limit
+  
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subscriptions  Subscription[]
+  workoutPlans   WorkoutPlan[]
+  nutritionPlans NutritionPlan[]
+  reviews        Review[]
+
+  @@map("coaches")
+  @@index([userId])
+  @@index([isAcceptingClients])
+  @@index([rating]) // For coach rankings
+  @@index([monthlyRate]) // For price filtering
+}
+
+model Client {
+  id                String    @id @default(cuid())
+  userId            String    @unique @map("user_id")
+  goals             String?   @db.Text
+  fitnessLevel      String?   @map("fitness_level")
+  medicalConditions String?   @map("medical_conditions") @db.Text
+  height            Decimal?  @db.Decimal(5, 2) // in cm
+  initialWeight     Decimal?  @map("initial_weight") @db.Decimal(5, 2)
+  currentWeight     Decimal?  @map("current_weight") @db.Decimal(5, 2) // Track progress
+  targetWeight      Decimal?  @map("target_weight") @db.Decimal(5, 2)
+  dateOfBirth       DateTime? @map("date_of_birth") // For age-appropriate plans
+  
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  subscriptions Subscription[]
+  workoutPlans   WorkoutPlan[]
+  nutritionPlans NutritionPlan[]
+  reviews       Review[]
+
+  @@map("clients")
+  @@index([userId])
+}
+
+// Core relationship: Client subscribes to Coach
+model Subscription {
+  id          String             @id @default(cuid())
+  clientId    String             @map("client_id")
+  coachId     String             @map("coach_id")
+  status      SubscriptionStatus @default(ACTIVE)
+  startDate   DateTime           @default(now()) @map("start_date")
+  endDate     DateTime?          @map("end_date")
+  monthlyRate Decimal            @map("monthly_rate") @db.Decimal(10, 2)
+  currency    String             @default("USD") // Multi-currency support
+  notes       String?            @db.Text // Coach's notes about this client
+  
+  // Billing fields
+  nextBillingDate DateTime? @map("next_billing_date")
+  lastBillingDate DateTime? @map("last_billing_date")
+  
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  client         Client          @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  coach          Coach           @relation(fields: [coachId], references: [id], onDelete: Cascade)
+  workoutPlans   WorkoutPlan[]
+  nutritionPlans NutritionPlan[]
+
+  @@map("subscriptions")
+  @@index([clientId])
+  @@index([coachId])
+  @@index([status])
+  @@index([nextBillingDate]) // For billing cron jobs
+  @@unique([clientId, coachId, status]) // Prevent duplicate active subscriptions
+}
+
+// Coach assigns workout plans to clients
+model WorkoutPlan {
+  id             String     @id @default(cuid())
+  subscriptionId String?    @map("subscription_id") // optional, only for coach-assigned
+  coachId        String?    @map("coach_id")        // optional
+  clientId       String?    @map("client_id")       // optional
+  title          String
+  description    String?    @db.Text
+  status         PlanStatus @default(ACTIVE)
+  weekNumber     Int?       @map("week_number")
+  difficulty     String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  coach        Coach?        @relation(fields: [coachId], references: [id], onDelete: Cascade)
+  client       Client?       @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  exercises    Exercise[]
+
+  @@map("workout_plans")
+  @@index([subscriptionId])
+  @@index([coachId])
+  @@index([clientId])
+  @@index([status])
+  @@index([weekNumber])
+}
+
+
+model Exercise {
+  id           String   @id @default(cuid())
+  workoutPlanId String   @map("workout_plan_id")
+  name         String
+  sets         Int
+  reps         Int
+  videoUrl     String?  // optional, URL to exercise demo
+
+  // Relationships
+  workoutPlan WorkoutPlan @relation(fields: [workoutPlanId], references: [id], onDelete: Cascade)
+
+  @@map("exercises")
+  @@index([workoutPlanId])
+}
+
+// Coach assigns nutrition plans to clients
+model NutritionPlan {
+  id             String     @id @default(cuid())
+  subscriptionId String     @map("subscription_id")
+  coachId        String     @map("coach_id")
+  userId         String     @map("user_id") // The client receiving the plan
+  title          String
+  description    String?    @db.Text
+  meals          Meal[] // Relation instead of JSON
+  dailyCalories  Int?       @map("daily_calories")
+  dailyProtein   Int?       @map("daily_protein") // grams
+  dailyCarbs     Int?       @map("daily_carbs") // grams
+  dailyFats      Int?       @map("daily_fats") // grams
+  status         PlanStatus @default(ACTIVE)
+  
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  coach        Coach        @relation(fields: [coachId], references: [id], onDelete: Cascade)
+  client      Client      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+
+  @@map("nutrition_plans")
+  @@index([subscriptionId])
+  @@index([coachId])
+  @@index([status])
+}
+
+model Meal {
+  id               String         @id @default(cuid())
+  nutritionPlanId  String         @map("nutrition_plan_id")
+  title            String
+  description      String?
+  mealType         String         // e.g., "breakfast", "lunch", "snack"
+  calories         Int?
+  protein          Int?
+  carbs            Int?
+  fats             Int?
+  order            Int?           // For ordering meals in a plan
+
+  nutritionPlan NutritionPlan @relation(fields: [nutritionPlanId], references: [id], onDelete: Cascade)
+
+  @@index([nutritionPlanId])
+  // Add more indexes as needed
+}
+
+// Separate Review model
+model Review {
+  id             String       @id @default(cuid())
+  subscriptionId String       @map("subscription_id")
+  clientId       String       @map("client_id")
+  coachId        String       @map("coach_id")
+  rating         Decimal      @db.Decimal(3, 2) // 1.00 to 5.00
+  comment        String?      @db.Text
+  status         ReviewStatus @default(PENDING) // Moderation
+  isAnonymous    Boolean      @default(false) @map("is_anonymous")
+  
+  // Helpful for users
+  helpfulCount   Int          @default(0) @map("helpful_count")
+  
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relationships
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  coach  Coach  @relation(fields: [coachId], references: [id], onDelete: Cascade)
+
+  @@map("reviews")
+  @@index([coachId])
+  @@index([rating])
+  @@index([status])
+  @@index([createdAt])
+  @@unique([subscriptionId]) // One review per subscription
+}
+
+// For tracking coach performance and client progress
+model ProgressEntry {
+  id             String   @id @default(cuid())
+  subscriptionId String   @map("subscription_id")
+  weight         Decimal? @db.Decimal(5, 2)
+  bodyFatPct     Decimal? @map("body_fat_pct") @db.Decimal(4, 2)
+  muscleMass     Decimal? @map("muscle_mass") @db.Decimal(5, 2)
+  notes          String?  @db.Text
+  photos         String[] // URLs to progress photos
+  
+  recordedAt DateTime @default(now()) @map("recorded_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@map("progress_entries")
+  @@index([subscriptionId])
+  @@index([recordedAt])
+}
+
+// For system notifications and messages
+model Notification {
+  id       String  @id @default(cuid())
+  userId   String  @map("user_id")
+  title    String
+  message  String  @db.Text
+  type     String  // "plan_updated", "payment_due", "review_request"
+  isRead   Boolean @default(false) @map("is_read")
+  metadata Json?   // Additional context datalkk
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("notifications")
+  @@index([userId])
+  @@index([isRead])
+  @@index([createdAt])
+}
+
+// POTENTIAL HOSTING ISSUES TO ADDRESS:
+
+/*
+1. CONNECTION POOLING:
+   - Add connection pooling in production: `?pgbouncer=true&connection_limit=5`
+   - Consider using Prisma's connection pooling or external solution
+
+2. DATABASE CONSTRAINTS:
+   - Add CHECK constraints for valid ranges:
+     ALTER TABLE coaches ADD CONSTRAINT rating_check CHECK (rating >= 0 AND rating <= 5);
+     ALTER TABLE reviews ADD CONSTRAINT rating_check CHECK (rating >= 1 AND rating <= 5);
+
+3. FILE STORAGE:
+   - Avatar URLs and progress photos need external storage (S3, Cloudinary)
+   - Don't store files directly in database
+
+4. PERFORMANCE CONSIDERATIONS:
+   - JSON fields (exercises, meals) might need optimization for large data
+   - Consider pagination for reviews and progress entries
+   - Add composite indexes for complex queries
+
+5. SECURITY:
+   - Add rate limiting at application level
+   - Validate all JSON data before storage
+   - Implement row-level security (RLS) in PostgreSQL if needed
+
+6. BACKUP & MONITORING:
+   - Set up automated backups
+   - Monitor query performance
+   - Track connection pool usage
+
+7. SCALABILITY:
+   - Consider read replicas for heavy read operations
+   - Cache frequently accessed coach profiles
+   - Index optimization based on actual query patterns
+*/
